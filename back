@@ -1,0 +1,262 @@
+function doGet(e) {
+  const action = e.parameter.action;
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  
+  try {
+    // 1. АВТОРИЗАЦІЯ
+    if (action === 'login') {
+      const users = getData('Users');
+      const user = users.find(u => String(u.Login).trim() === String(e.parameter.login).trim() && String(u.Password).trim() === String(e.parameter.password).trim());
+      if (user) { 
+        const s = {...user}; 
+        delete s.Password; 
+        return createResponse({ success: true, user: s }); 
+      }
+      return createResponse({ success: false, message: "Невірний логін або пароль" });
+    }
+
+    // 2. ДОВІДНИКИ
+    if (action === 'getInitialData') {
+      return createResponse({ costItems: getData('CostItems'), contractors: getData('Contractors') });
+    }
+
+    // 3. РЕЄСТР КОШТОРИСІВ
+    if (action === 'getEstimates') {
+      const all = getData('Estimates');
+      if (e.parameter.role === 'R3' || e.parameter.role === 'R4') return createResponse(all);
+      return createResponse(all.filter(est => String(est.ContractorID).trim() === String(e.parameter.contractorId).trim()));
+    }
+
+    // 4. СТВОРЕННЯ КОШТОРИСУ (З КОМЕНТАРЕМ)
+    if (action === 'createEstimate') {
+      const sheet = ss.getSheetByName('Estimates');
+      
+      // Генеруємо новий ID
+      const newID = "EST-" + (sheet.getLastRow() + 100);
+      
+      // Отримуємо коментар з параметрів запиту (якщо порожньо — буде пустий рядок)
+      const comment = e.parameter.comment || "";
+      
+      // Додаємо новий рядок у таблицю Estimates
+      // Порядок колонок: ID, Name, ContractorID, CostItemID, Status, TotalAmount, CreatedAt, AuthorID, Comment
+      sheet.appendRow([
+        newID, 
+        e.parameter.name, 
+        e.parameter.contractorId, 
+        e.parameter.costItemId, 
+        'Draft', 
+        0, 
+        new Date(), 
+        e.parameter.authorId,
+        comment
+      ]);
+      
+      // Формуємо текст для логу: якщо є коментар, додаємо його до стандартного повідомлення
+      const logMsg = comment ? `Новий кошторис створено. Примітка: ${comment}` : "Новий кошторис створено";
+      
+      // Записуємо в AuditLog
+      writeToAuditLog(newID, "Створення кошторису", logMsg, e.parameter.authorId);
+      
+      return createResponse({ success: true, id: newID });
+    }
+
+    // 5. ДОДАВАННЯ РОБОТИ (З КОМЕНТАРЕМ)
+    if (action === 'addWork') {
+      const estId = e.parameter.estId;
+      const name = e.parameter.name;
+      const unit = e.parameter.unit;
+      const qty = parseFloat(e.parameter.qty) || 0;
+      const price = parseFloat(e.parameter.price) || 0;
+      const userId = e.parameter.userId;
+      const comment = e.parameter.comment || ""; // Отримуємо коментар
+
+      const sheet = ss.getSheetByName('EstimateItems');
+      const itemId = Utilities.getUuid();
+      const total = qty * price;
+
+      // Додаємо рядок: ItemID, EstimateID, WorkName, Unit, Quantity, Price, Total, Comment
+      sheet.appendRow([itemId, estId, name, unit, qty, price, total, comment]);
+
+      // Формуємо текст для логу
+      const logMessage = comment 
+        ? `Додано роботу: "${name}" (${qty} ${unit}). Коментар: ${comment}`
+        : `Додано роботу: "${name}" (${qty} ${unit})`;
+        
+      writeToAuditLog(estId, "Додавання роботи", logMessage, userId);
+      
+      recalculateEstimateTotal(estId); 
+      return createResponse({ success: true, itemId: itemId });
+    }
+
+    // 6. ДОДАВАННЯ МАТЕРІАЛУ (З КОМЕНТАРЕМ)
+    if (action === 'addMaterial') {
+      const estId = e.parameter.estId;
+      const itemId = e.parameter.itemId;
+      const name = e.parameter.name;
+      const userId = e.parameter.userId;
+      const comment = e.parameter.comment || ""; // Отримуємо коментар
+      
+      const sheet = ss.getSheetByName('Materials');
+      const ratio = parseFloat(e.parameter.ratio) || 0;
+      const workQty = parseFloat(e.parameter.workQty) || 0;
+      const price = parseFloat(e.parameter.price) || 0;
+      const qty = (workQty * ratio).toFixed(2);
+      const total = (qty * price).toFixed(2);
+      
+      const matId = "MAT-" + Date.now();
+      
+      // Додаємо рядок: MaterialID, ItemID, Name, Unit, Ratio, Quantity, Price, Total, Comment
+      sheet.appendRow([matId, itemId, name, e.parameter.unit, ratio, qty, price, total, comment]);
+      
+      // Формуємо текст для логу
+      const logMessage = comment 
+        ? `Додано матеріал: ${name} (К-ть: ${qty}). Коментар: ${comment}`
+        : `Додано матеріал: ${name} (К-ть: ${qty})`;
+
+      writeToAuditLog(estId, "Додавання матеріалу", logMessage, userId);
+      recalculateEstimateTotal(estId);
+      
+      return createResponse({ success: true });
+    }
+
+    // ВИДАЛЕННЯ РОБОТИ (та всіх її матеріалів)
+    if (action === 'deleteWork') {
+      const itemId = e.parameter.itemId;
+      const estId = e.parameter.estId;
+      const userId = e.parameter.userId;
+
+      const workSheet = ss.getSheetByName('EstimateItems');
+      const matSheet = ss.getSheetByName('Materials');
+
+      // Видаляємо роботу
+      deleteRowById(workSheet, 0, itemId); // 0 - індекс ItemID
+      // Видаляємо всі матеріали цієї роботи
+      deleteRowsByFilter(matSheet, 1, itemId); // 1 - індекс ItemID у матеріалах
+
+      writeToAuditLog(estId, "Видалення роботи", `Видалено роботу ID: ${itemId}`, userId);
+      recalculateEstimateTotal(estId);
+      return createResponse({ success: true });
+    }
+
+    // ВИДАЛЕННЯ МАТЕРІАЛУ
+    if (action === 'deleteMaterial') {
+      const matId = e.parameter.matId;
+      const estId = e.parameter.estId;
+      const userId = e.parameter.userId;
+
+      const matSheet = ss.getSheetByName('Materials');
+      deleteRowById(matSheet, 0, matId); // 0 - індекс MaterialID
+
+      writeToAuditLog(estId, "Видалення матеріалу", `Видалено матеріал ID: ${matId}`, userId);
+      recalculateEstimateTotal(estId);
+      return createResponse({ success: true });
+    }
+
+    // 7. ОТРИМАННЯ ВМІСТУ КОШТОРИСУ
+    if (action === 'getEstimateContent') {
+      const items = getData('EstimateItems').filter(i => i.EstimateID == e.parameter.estId);
+      const materials = getData('Materials');
+      const fullData = items.map(item => {
+        item.materials = materials.filter(m => m.ItemID == item.ItemID);
+        return item;
+      });
+      return createResponse(fullData);
+    }
+
+    // 8. ЗМІНА СТАТУСУ
+    if (action === 'changeStatus') {
+      const estId = e.parameter.estId;
+      const newStatus = e.parameter.status;
+      const comment = e.parameter.comment || "";
+      const userId = e.parameter.userId;
+
+      const estSheet = ss.getSheetByName('Estimates');
+      const data = estSheet.getDataRange().getValues();
+      let isUpdated = false;
+
+      for (let i = 1; i < data.length; i++) {
+        if (String(data[i][0]) === String(estId)) {
+          estSheet.getRange(i + 1, 5).setValue(newStatus);
+          isUpdated = true;
+          break;
+        }
+      }
+
+      if (isUpdated) {
+        writeToAuditLog(estId, "Зміна статусу на: " + newStatus, comment, userId);
+        return createResponse({ success: true });
+      } else {
+        return createResponse({ success: false, message: "Кошторис не знайдено" });
+      }
+    }
+
+  } catch (err) { 
+    return createResponse({ success: false, error: err.toString() }); 
+  }
+}
+
+/**
+ * ФУНКЦІЇ ПІДТРИМКИ
+ */
+function writeToAuditLog(estimateId, action, comment, userId) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('AuditLog');
+  sheet.appendRow([Utilities.getUuid(), estimateId, new Date(), userId, action, comment || ""]);
+}
+
+function recalculateEstimateTotal(estId) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const items = getData('EstimateItems').filter(i => String(i.EstimateID) === String(estId));
+  const materials = getData('Materials');
+  
+  let totalSum = 0;
+  items.forEach(item => {
+    totalSum += parseFloat(item.Total || 0);
+    const mats = materials.filter(m => String(m.ItemID) === String(item.ItemID));
+    mats.forEach(m => totalSum += parseFloat(m.Total || 0));
+  });
+
+  const estSheet = ss.getSheetByName('Estimates');
+  const data = estSheet.getDataRange().getValues();
+  for (let i = 1; i < data.length; i++) {
+    if (String(data[i][0]) === String(estId)) {
+      estSheet.getRange(i + 1, 6).setValue(totalSum);
+      break;
+    }
+  }
+}
+
+function getData(sheetName) {
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(sheetName);
+  if (!sheet) return [];
+  const vals = sheet.getDataRange().getValues();
+  if (vals.length < 2) return [];
+  const headers = vals.shift().map(h => h.toString().trim());
+  return vals.map(row => {
+    const obj = {};
+    headers.forEach((h, i) => obj[h] = row[i]);
+    return obj;
+  });
+}
+
+function createResponse(data) {
+  return ContentService.createTextOutput(JSON.stringify(data)).setMimeType(ContentService.MimeType.JSON);
+}
+
+function deleteRowById(sheet, colIndex, id) {
+  const data = sheet.getDataRange().getValues();
+  for (let i = data.length - 1; i >= 1; i--) {
+    if (String(data[i][colIndex]) === String(id)) {
+      sheet.deleteRow(i + 1);
+    }
+  }
+}
+
+function deleteRowsByFilter(sheet, colIndex, filterValue) {
+  const data = sheet.getDataRange().getValues();
+  for (let i = data.length - 1; i >= 1; i--) {
+    if (String(data[i][colIndex]) === String(filterValue)) {
+      sheet.deleteRow(i + 1);
+    }
+  }
+}
